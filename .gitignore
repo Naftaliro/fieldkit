@@ -1,0 +1,5 @@
+dist/
+site/
+*.log
+toolkit/netfix-report-*.txt
+toolkit/netfix-status.txt
