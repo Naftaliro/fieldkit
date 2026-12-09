@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Next line: if this file picked up Windows line endings on the way here, run a clean copy.
 if grep -q "$(printf '\r')" "$0" 2>/dev/null; then t=$(mktemp) && tr -d '\r' < "$0" > "$t" && NETFIX_SELF="$0" exec bash "$t" "$@"; fi #
-# netfix - find and fix network problems on Ubuntu and Rocky Linux machines.
+# netfix - find and fix network problems, set up SSH, and manage users on
+# Ubuntu, Debian and the RHEL family (RHEL, Rocky, AlmaLinux, CentOS Stream).
 #
-#   sudo bash netfix.sh                     menu: quick check, find + fix, setup, undo
+#   sudo bash netfix.sh                     menu: quick check, find + fix, setup, users, undo
 #   sudo bash netfix.sh --quick             SSH on? network ok? IPs, static? One line per server
 #   sudo bash netfix.sh --check             look only, change no config, save a report
 #   sudo bash netfix.sh --auto              apply the safe fixes without asking
@@ -11,15 +12,18 @@ if grep -q "$(printf '\r')" "$0" 2>/dev/null; then t=$(mktemp) && tr -d '\r' < "
 #   sudo bash netfix.sh --setup             set a static IP and the SSH port, then check
 #   sudo bash netfix.sh --setup --nm        same, configuring through NetworkManager
 #   sudo bash netfix.sh --setup --netplan   same, configuring through netplan (Ubuntu)
+#   sudo bash netfix.sh --users             list the users (menu to add / remove in a terminal)
+#   sudo bash netfix.sh --adduser NAME      add a user; --admin gives sudo, --key FILE adds SSH keys
+#   sudo bash netfix.sh --deluser NAME      remove a user; --keep-home keeps files, --yes skips questions
 #
-# Works offline with NetworkManager (Rocky Linux / Ubuntu) or netplan (Ubuntu).
-# Uses only what ships with Ubuntu 20.04+ and Rocky Linux 8+.
+# Works offline with NetworkManager or netplan. Uses only what ships with
+# Ubuntu 20.04+ and RHEL / Rocky Linux 8+.
 # Config is backed up to /var/backups/netfix before any change.
 
 [ -n "${BASH_VERSION:-}" ] || { echo "Run it with bash: sudo bash netfix.sh"; exit 1; }
 if ((BASH_VERSINFO[0] < 4)); then echo "Needs bash 4 or newer."; exit 1; fi
 
-VERSION="1.4"
+VERSION="1.5"
 shopt -s nullglob
 
 SELF="${NETFIX_SELF:-${BASH_SOURCE[0]}}"
@@ -2552,6 +2556,7 @@ OS_LIKE=""
 OS_VER=""
 OS_PRETTY=""
 IS_RHEL=0
+IS_DEB=0
 SSH_SVC="ssh"
 SELINUX_MODE="Disabled"
 SELINUX_PORT_ADDED=0
@@ -2740,10 +2745,40 @@ iface_dns() {
 ssh_installed() {
     if (( IS_RHEL )) && command -v rpm >/dev/null 2>&1; then
         rpm -q openssh-server >/dev/null 2>&1
-    elif command -v dpkg-query >/dev/null 2>&1; then
+    elif (( IS_DEB )) && command -v dpkg-query >/dev/null 2>&1; then
         dpkg-query -W -f='${Status}' openssh-server 2>/dev/null | grep -q 'install ok installed'
     else
-        command -v sshd >/dev/null 2>&1
+        command -v sshd >/dev/null 2>&1 || [[ -x /usr/sbin/sshd ]]
+    fi
+}
+
+# The SSH service is "sshd" on the RHEL family and "ssh" on Debian/Ubuntu.
+# Trust the units that exist over the distro name.
+detect_ssh_svc() {
+    local s
+    for s in sshd ssh; do
+        if systemctl cat "$s.service" >/dev/null 2>&1 || systemctl cat "$s.socket" >/dev/null 2>&1; then
+            # "sshd" is only an alias of ssh.service on Debian/Ubuntu.
+            if [[ $s == sshd ]] && (( ! IS_RHEL )) && systemctl cat ssh.service >/dev/null 2>&1; then continue; fi
+            SSH_SVC=$s; return 0
+        fi
+    done
+    if (( IS_DEB )); then SSH_SVC=ssh; else SSH_SVC=sshd; fi
+}
+
+# Installs openssh-server with whichever package manager this machine has.
+install_ssh_server() {
+    if command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update >>"$LOG_FILE" 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server >>"$LOG_FILE" 2>&1
+    elif command -v dnf >/dev/null 2>&1; then
+        dnf install -y openssh-server >>"$LOG_FILE" 2>&1
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y openssh-server >>"$LOG_FILE" 2>&1
+    elif command -v zypper >/dev/null 2>&1; then
+        zypper --non-interactive install openssh >>"$LOG_FILE" 2>&1
+    else
+        return 1
     fi
 }
 
@@ -3343,29 +3378,33 @@ preflight() {
         *" rocky "*|*" rhel "*|*" centos "*|*" almalinux "*|*" fedora "*) IS_RHEL=1 ;;
     esac
 
+    case " $OS_ID $OS_LIKE " in
+        *" debian "*|*" ubuntu "*) IS_DEB=1 ;;
+    esac
+
+    local major=${OS_VER%%.*}
+    [[ $major =~ ^[0-9]+$ ]] || major=0
     if [[ $OS_ID == ubuntu ]]; then
-        if [[ $OS_VER != 24.04 && $OS_VER != 22.04 && $OS_VER != 20.04 ]]; then
-            warn "This script was tested on Ubuntu 20.04-24.04, but this machine runs ${OS_PRETTY:-an unknown version}."
+        if (( major < 20 )); then
+            warn "This script was made for Ubuntu 20.04 and newer, but this machine runs ${OS_PRETTY:-an unknown version}."
             yes_no "Continue anyway?" n || exit 0
         fi
-    elif [[ $OS_ID == rocky ]]; then
-        local major=${OS_VER%%.*}
-        if [[ $major != 8 && $major != 9 && $major != 10 ]]; then
-            warn "This script was tested on Rocky Linux 8-10, but this machine runs ${OS_PRETTY:-an unknown version}."
+    elif [[ $OS_ID == rocky || $OS_ID == rhel || $OS_ID == almalinux || $OS_ID == centos || $OS_ID == ol ]]; then
+        if (( major < 8 || major > 10 )); then
+            warn "This script was made for RHEL, Rocky, AlmaLinux and CentOS Stream 8-10, but this machine runs ${OS_PRETTY:-an unknown version}."
             yes_no "Continue anyway?" n || exit 0
         fi
-    elif (( IS_RHEL )); then
-        warn "This script was made for Rocky Linux and Ubuntu, but this machine runs ${OS_PRETTY:-an unknown Linux}."
-        yes_no "Continue anyway?" y || exit 0
+    elif (( IS_RHEL || IS_DEB )); then
+        # A relative of a supported system (Debian, Mint, Pop!_OS, Fedora, ...).
+        warn "This script was made for Ubuntu and the RHEL family. This machine runs ${OS_PRETTY:-an unknown Linux}, a close relative."
+        yes_no "Continue?" y || exit 0
     else
-        die "This script only supports Rocky Linux and Ubuntu." "Nothing was changed."
+        warn "This script hasn't been tried on ${OS_PRETTY:-this Linux}."
+        info "It can work if the machine uses NetworkManager or netplan. Settings are backed up first."
+        yes_no "Continue anyway?" n || exit 0
     fi
 
-    if (( IS_RHEL )); then
-        SSH_SVC=sshd
-    else
-        SSH_SVC=ssh
-    fi
+    detect_ssh_svc
     if command -v getenforce >/dev/null 2>&1; then
         SELINUX_MODE=$(getenforce 2>/dev/null || echo Disabled)
     fi
@@ -3376,7 +3415,7 @@ preflight() {
     done
     if (( IS_RHEL )); then
         command -v rpm >/dev/null 2>&1 || die "A required program is missing: rpm" "Nothing was changed."
-    else
+    elif (( IS_DEB )); then
         command -v dpkg-query >/dev/null 2>&1 || die "A required program is missing: dpkg-query" "Nothing was changed."
     fi
 
@@ -4220,16 +4259,10 @@ apply_ssh() {
     if ! ssh_installed; then
         info "Installing the SSH server (openssh-server)..."
         local inst_ok=0
-        if (( IS_RHEL )); then
-            local pkgmgr=dnf
-            command -v dnf >/dev/null 2>&1 || pkgmgr=yum
-            "$pkgmgr" install -y openssh-server >>"$LOG_FILE" 2>&1 && inst_ok=1
-        else
-            DEBIAN_FRONTEND=noninteractive apt-get update >>"$LOG_FILE" 2>&1
-            DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server >>"$LOG_FILE" 2>&1 && inst_ok=1
-        fi
+        install_ssh_server && ssh_installed && inst_ok=1
         if (( inst_ok )); then
             ok "Installed the SSH server"
+            detect_ssh_svc
             [[ -f $BACKUP_DIR/ssh/sshd_config ]]   || cp -a /etc/ssh/sshd_config "$BACKUP_DIR/ssh/"
             [[ -d $BACKUP_DIR/ssh/sshd_config.d || ! -d /etc/ssh/sshd_config.d ]] || cp -a /etc/ssh/sshd_config.d "$BACKUP_DIR/ssh/"
         else
@@ -4529,6 +4562,269 @@ quick_check() {
   [ $status = OK ]
 }
 
+# ---------------------------------------------------------------- users
+
+USER_NAME=""
+USER_ADMIN=0
+USER_KEY=""
+USER_KEEP_HOME=0
+ASSUME_YES=0
+
+uid_min() {
+  local v
+  v=$(awk '$1=="UID_MIN" {print $2; exit}' /etc/login.defs 2>/dev/null)
+  echo "${v:-1000}"
+}
+
+valid_username() { [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; }
+
+# Ordinary login accounts: not system accounts, and with a real shell.
+human_users() {
+  getent passwd | awk -F: -v min="$(uid_min)" \
+    '$3 >= min && $3 < 60000 && $7 !~ /(nologin|false|sync|halt|shutdown)$/ {print $1}'
+}
+
+# The group that grants sudo here: "wheel" on the RHEL family, "sudo" on Debian/Ubuntu.
+admin_group() {
+  local g order="sudo wheel"
+  [ "$IS_RHEL" = 1 ] && order="wheel sudo"
+  for g in $order; do getent group "$g" >/dev/null 2>&1 && { echo "$g"; return 0; }; done
+  return 1
+}
+
+is_admin() { id -nG "$1" 2>/dev/null | tr ' ' '\n' | grep -qxE 'sudo|wheel|admin'; }
+
+# P = has a password, L = locked, NP = no password.
+passwd_state() { passwd -S "$1" 2>/dev/null | awk '{print $2; exit}'; }
+
+user_home() { getent passwd "$1" | cut -d: -f6; }
+
+# sshd's settings as they apply to USER (Match blocks included).
+sshd_settings_for() {
+  have sshd || [ -x /usr/sbin/sshd ] || return 1
+  [ -d /run/sshd ] || mkdir -p /run/sshd 2>/dev/null
+  sshd -T -C "user=$1,host=localhost,addr=127.0.0.1" 2>/dev/null
+}
+
+# sshd_list KEY: the values of a list setting from "sshd -T" output, on one line.
+sshd_list() {
+  awk -v k="$1" '$1==k {for (i = 2; i <= NF; i++) out = out (out == "" ? "" : " ") $i} END {print out}'
+}
+
+# Prints one line per reason USER can't log in over SSH. Nothing = no obstacle found.
+ssh_login_blockers() {
+  local name=$1 cfg list p g hit home state
+  cfg=$(sshd_settings_for "$name") || return 0
+  [ -n "$cfg" ] || return 0
+  list=$(sshd_list allowusers <<< "$cfg")
+  if [ -n "$list" ]; then
+    hit=0
+    # shellcheck disable=SC2254
+    for p in $list; do case $name in ${p%%@*}) hit=1 ;; esac; done
+    [ $hit = 1 ] || echo "allowusers:SSH only lets these users in: $list"
+  fi
+  list=$(sshd_list allowgroups <<< "$cfg")
+  if [ -n "$list" ]; then
+    hit=0
+    for g in $list; do id -nG "$name" 2>/dev/null | tr ' ' '\n' | grep -qxF "$g" && hit=1; done
+    [ $hit = 1 ] || echo "allowgroups:SSH only lets these groups in: $list"
+  fi
+  list=$(sshd_list denyusers <<< "$cfg")
+  # shellcheck disable=SC2254
+  for p in $list; do case $name in ${p%%@*}) echo "denyusers:SSH is set to refuse $name (DenyUsers)" ;; esac; done
+  home=$(user_home "$name"); state=$(passwd_state "$name")
+  if grep -q '^passwordauthentication no' <<< "$cfg"; then
+    [ -s "$home/.ssh/authorized_keys" ] ||
+      echo "nokey:Password logins are off on this machine and $name has no SSH key"
+  elif [ "$state" != P ] && [ ! -s "$home/.ssh/authorized_keys" ]; then
+    echo "nopass:$name has no password and no SSH key yet"
+  fi
+}
+
+# Adds USER to the existing AllowUsers line, keeping a copy of the file first.
+ssh_allow_user() {
+  local name=$1 f target="" svc
+  for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
+    [ -f "$f" ] || continue
+    grep -qiE '^[[:space:]]*AllowUsers[[:space:]]' "$f" && { target=$f; break; }
+  done
+  [ -n "$target" ] || { warn "Couldn't find the AllowUsers line. Add $name to it by hand."; return 1; }
+  mkdir -p "$BACKUP_ROOT/$STAMP/ssh" && cp -a "$target" "$BACKUP_ROOT/$STAMP/ssh/" || return 1
+  sed -i -E "0,/^[[:space:]]*AllowUsers[[:space:]]/I s/^([[:space:]]*AllowUsers[[:space:]].*)$/\1 $name/I" "$target"
+  if ! sshd -t 2>/dev/null; then
+    cp -a "$BACKUP_ROOT/$STAMP/ssh/${target##*/}" "$target"
+    bad "That edit made the SSH config invalid, so it was put back."
+    return 1
+  fi
+  svc=$(ssh_svc_name)
+  systemctl reload "$svc" 2>/dev/null || systemctl restart "$svc" 2>/dev/null
+  ok "Added $name to AllowUsers in $target (old copy in $BACKUP_ROOT/$STAMP/ssh)"
+}
+
+users_list() {
+  local name uid adm state now ssh why
+  section "Users on $HOST"
+  printf '  %s%-18s %-6s %-6s %-12s %-10s %s%s\n' "$B" USER UID SUDO PASSWORD "LOGGED IN" SSH "$N"
+  log "  USER UID SUDO PASSWORD LOGGED-IN SSH"
+  while read -r name; do
+    [ -n "$name" ] || continue
+    uid=$(id -u "$name" 2>/dev/null)
+    if is_admin "$name"; then adm=yes; else adm=no; fi
+    case $(passwd_state "$name") in P) state="set" ;; L|LK) state="locked" ;; NP) state="none" ;; *) state="?" ;; esac
+    if who 2>/dev/null | awk '{print $1}' | grep -qxF "$name"; then now=yes; else now=no; fi
+    why=$(ssh_login_blockers "$name" | head -n1)
+    if [ -z "$why" ]; then ssh=ok; else ssh="no: ${why#*:}"; fi
+    printf '  %-18s %-6s %-6s %-12s %-10s %s\n' "$name" "$uid" "$adm" "$state" "$now" "$ssh"
+    log "  $name $uid $adm $state $now $ssh"
+  done < <(human_users)
+  note ""
+  case $(passwd_state root) in
+    P) info "root has a password." ;;
+    *) info "root has no usable password (normal on Ubuntu). Keep at least one sudo user." ;;
+  esac
+}
+
+# user_add NAME: uses USER_ADMIN, USER_KEY (file with public keys).
+user_add() {
+  local name=$1 shell=/bin/bash grp home line added=0 blockers b
+  if ! valid_username "$name"; then
+    bad "\"$name\" isn't a usable user name. Use lowercase letters, digits, - and _, starting with a letter."
+    return 1
+  fi
+  if getent passwd "$name" >/dev/null 2>&1; then bad "User $name already exists."; return 1; fi
+  if [ -n "$USER_KEY" ] && [ ! -r "$USER_KEY" ]; then bad "Can't read the key file $USER_KEY"; return 1; fi
+  [ -x /bin/bash ] || shell=/bin/sh
+
+  step "Adding user $name"
+  if ! useradd -m -s "$shell" "$name" 2>>"$REPORT"; then bad "useradd failed."; return 1; fi
+  home=$(user_home "$name")
+  ok "Created $name (home: $home)"
+
+  if [ "$USER_ADMIN" = 1 ]; then
+    if grp=$(admin_group) && usermod -aG "$grp" "$name" 2>>"$REPORT"; then ok "$name can use sudo (group: $grp)"
+    else warn "Couldn't give $name sudo: no sudo or wheel group on this machine."; fi
+  fi
+
+  if [ -n "$USER_KEY" ]; then
+    install -d -m 700 -o "$name" -g "$(id -gn "$name")" "$home/.ssh"
+    while IFS= read -r line || [ -n "$line" ]; do
+      line=${line%$'\r'}
+      [[ $line =~ ^(ssh-|ecdsa-|sk-) ]] || continue
+      printf '%s\n' "$line" >> "$home/.ssh/authorized_keys"; added=$((added + 1))
+    done < "$USER_KEY"
+    if [ $added -gt 0 ]; then
+      chown "$name:$(id -gn "$name")" "$home/.ssh/authorized_keys"; chmod 600 "$home/.ssh/authorized_keys"
+      have restorecon && restorecon -R "$home/.ssh" 2>/dev/null
+      ok "Installed $added SSH key(s) for $name"
+    else
+      warn "No public keys found in $USER_KEY (expected lines starting with ssh-ed25519, ssh-rsa, ...)."
+    fi
+  fi
+
+  if [ -t 0 ] && [ -t 1 ]; then
+    note ""; note "  Set a password for $name:"
+    if passwd "$name" </dev/tty; then ok "Password set"
+    else warn "No password set. Set one later with: sudo passwd $name"; fi
+  else
+    warn "No password set (not running in a terminal). Set one with: sudo passwd $name"
+  fi
+
+  blockers=$(ssh_login_blockers "$name")
+  if [ -z "$blockers" ]; then
+    ok "$name can log in over SSH (port $(ssh_port))"
+  else
+    while IFS= read -r b; do
+      [ -n "$b" ] || continue
+      warn "${b#*:}"
+      case ${b%%:*} in
+        allowusers)
+          if [ "$ASSUME_YES" = 1 ] || { [ -t 0 ] && ui_yesno "SSH access" "Add $name to the AllowUsers list so they can log in over SSH?"; }; then
+            ssh_allow_user "$name"
+          else
+            info "To allow it later, add $name to the AllowUsers line in /etc/ssh/sshd_config."
+          fi ;;
+        allowgroups) info "Add $name to one of those groups: sudo usermod -aG GROUP $name" ;;
+        nokey)       info "Give them a key: sudo bash $SELF --adduser NAME --key FILE  (or add it to $home/.ssh/authorized_keys)" ;;
+      esac
+    done <<< "$blockers"
+  fi
+  log "user added: $name sudo=$USER_ADMIN keys=$added by ${SUDO_USER:-root}"
+}
+
+# user_del NAME: uses USER_KEEP_HOME, ASSUME_YES.
+user_del() {
+  local name=$1 uid home me others=0 u nproc size="" rm_home=1 f
+  if ! getent passwd "$name" >/dev/null 2>&1; then bad "There is no user called $name."; return 1; fi
+  uid=$(id -u "$name"); home=$(user_home "$name")
+  me=${SUDO_USER:-$(logname 2>/dev/null || true)}
+  if [ "$uid" = 0 ]; then bad "Not removing root."; return 1; fi
+  if [ "$uid" -lt "$(uid_min)" ]; then bad "$name is a system account (UID $uid). Not removing it."; return 1; fi
+  if [ "$name" = "$me" ]; then bad "$name is the account you're logged in with. Log in as someone else to remove it."; return 1; fi
+  if is_admin "$name" && [ "$(passwd_state root)" != P ]; then
+    while read -r u; do [ "$u" != "$name" ] && is_admin "$u" && others=$((others + 1)); done < <(human_users)
+    if [ $others = 0 ]; then
+      bad "$name is the only user with sudo and root has no password. Removing it would lock everyone out."
+      info "Add another sudo user first: sudo bash $SELF --adduser NAME --admin"
+      return 1
+    fi
+  fi
+
+  [ "$USER_KEEP_HOME" = 1 ] && rm_home=0
+  nproc=$(pgrep -c -u "$name" 2>/dev/null || true)
+  [ -d "$home" ] && size=$(du -sh "$home" 2>/dev/null | awk '{print $1}')
+  step "Removing user $name"
+  info "Home: $home${size:+ ($size)}    Running programs: ${nproc:-0}"
+  if [ "$ASSUME_YES" != 1 ]; then
+    if ! { [ -t 0 ] && [ -t 1 ]; }; then bad "Not in a terminal, so nothing was removed. Add --yes to confirm."; return 1; fi
+    ui_yesno "Remove user" "Remove the user $name from $HOST? Anything they have running is stopped." || { note "  Left alone."; return 1; }
+    if [ $rm_home = 1 ] && [ -d "$home" ]; then
+      ui_yesno "Remove user" "Also delete their files in $home${size:+ ($size)}? No = keep the files." || rm_home=0
+    fi
+  fi
+
+  have loginctl && loginctl terminate-user "$name" >/dev/null 2>&1
+  pkill -KILL -u "$name" 2>/dev/null; sleep 1
+  have crontab && crontab -r -u "$name" 2>/dev/null
+  if [ $rm_home = 1 ]; then userdel -r "$name" 2>>"$REPORT"; else userdel "$name" 2>>"$REPORT"; fi
+  if getent passwd "$name" >/dev/null 2>&1; then bad "userdel failed. See $REPORT"; return 1; fi
+  if [ $rm_home = 1 ]; then ok "Removed $name and their home directory"
+  else ok "Removed $name (files kept in $home)"; fi
+
+  for f in /etc/sudoers.d/*; do
+    [ -f "$f" ] && grep -qw -- "$name" "$f" 2>/dev/null && warn "$f still mentions $name. Check and remove it."
+  done
+  if grep -rqiE "^[[:space:]]*AllowUsers[[:space:]].*\b$name\b" /etc/ssh/sshd_config /etc/ssh/sshd_config.d 2>/dev/null; then
+    info "$name is still named on the SSH AllowUsers line. Harmless, but you may want to tidy it."
+  fi
+  log "user removed: $name home_removed=$rm_home by ${SUDO_USER:-root}"
+}
+
+users_menu() {
+  local c name items=() u
+  while :; do
+    c=$(ui_menu "Users on $HOST" "Pick one:" \
+      1 "List users" \
+      2 "Add a user" \
+      3 "Remove a user" \
+      4 "Back") || break
+    case $c in
+      1) clear; users_list; pause ;;
+      2) clear
+         read -r -p "New user name: " name </dev/tty || continue
+         [ -n "$name" ] || continue
+         USER_ADMIN=0; USER_KEY=""
+         ui_yesno "Add user" "Should $name be allowed to use sudo (administrator)?" && USER_ADMIN=1
+         user_add "$name"; pause ;;
+      3) items=()
+         while read -r u; do [ -n "$u" ] && items+=("$u" "UID $(id -u "$u")$(is_admin "$u" && echo ', sudo')"); done < <(human_users)
+         if [ ${#items[@]} -eq 0 ]; then ui_msg "Users" "No ordinary users on this machine."; continue; fi
+         name=$(ui_menu "Remove a user" "Which user?" "${items[@]}") || continue
+         clear; USER_KEEP_HOME=0; user_del "$name"; pause ;;
+      *) break ;;
+    esac
+  done
+}
+
 # ---------------------------------------------------------------- flows
 
 list_fixes() {
@@ -4652,7 +4948,8 @@ menu_loop() {
       5 "Undo netfix changes" \
       6 "View the report" \
       7 "Set a static IP and SSH port" \
-      8 "Quit") || break
+      8 "Users: list, add, remove" \
+      9 "Quit") || break
     case $c in
       1) clear; quick_check; pause ;;
       2) clear; fix_loop ask; pause ;;
@@ -4661,16 +4958,17 @@ menu_loop() {
       5) undo_menu ;;
       6) view_report ;;
       7) clear; setup_flow; pause ;;
+      8) users_menu ;;
       *) break ;;
     esac
   done
   [ "$UI" = whiptail ] && clear
 }
 
-usage() { sed -n '4,17p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '4,21p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 main() {
-  local mode=menu
+  local mode=menu rc=0
   while [ $# -gt 0 ]; do
     case "$1" in
       -c|--check) mode=check ;;
@@ -4680,6 +4978,16 @@ main() {
       -q|--quick) mode=quick ;;
       --nm|--networkmanager) SETUP_ARGS+=(--nm) ;;
       --netplan) SETUP_ARGS+=(--netplan) ;;
+      -u|--users) mode=users ;;
+      --adduser|--deluser)
+        [ -n "${2:-}" ] || { echo "$1 needs a user name."; exit 1; }
+        mode=${1#--}; USER_NAME=$2; shift ;;
+      --admin|--sudo) USER_ADMIN=1 ;;
+      --key)
+        [ -n "${2:-}" ] || { echo "--key needs a file with public keys."; exit 1; }
+        USER_KEY=$2; shift ;;
+      --keep-home) USER_KEEP_HOME=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
       -h|--help) usage; exit 0 ;;
       *) echo "Unknown option: $1"; usage; exit 1 ;;
     esac
@@ -4688,7 +4996,7 @@ main() {
   [ "$(uname -s)" = Linux ] || { echo "Run this on the Linux server."; exit 1; }
   [ "$(id -u)" = 0 ] || { echo "Needs root. Run: sudo bash $SELF"; exit 1; }
   if [ $mode = quick ]; then
-    quick_check; local rc=$?
+    quick_check; rc=$?
     exit $rc
   fi
   init_report
@@ -4696,12 +5004,16 @@ main() {
     check) diagnose; list_fixes footer ;;
     auto) fix_loop auto ;;
     setup) setup_flow ;;
+    users) if [ -t 0 ] && [ -t 1 ]; then users_menu; else users_list; fi ;;
+    adduser) user_add "$USER_NAME" || rc=1 ;;
+    deluser) user_del "$USER_NAME" || rc=1 ;;
     menu)
       if [ -t 0 ] && [ -t 1 ]; then menu_loop
       else diagnose; list_fixes footer; fi ;;
   esac
   echo
   echo "Report saved: $REPORT"
+  return $rc
 }
 
 # Run main unless this file is sourced (for testing).
