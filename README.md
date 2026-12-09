@@ -74,6 +74,13 @@ sudo bash tests/distro-test.sh          # runs the user-management tests in cont
 The container tests have no systemd or real network, so they do not cover the
 static-IP setup.
 
+## Third-party software in the image
+
+The released image contains unmodified binaries of:
+
+- [Memtest86+](https://www.memtest.org/) 9.10, GPL-2.0. Source: <https://www.memtest.org/download/v9.10/mt86plus_9.10.src.zip>
+- [GNU GRUB](https://www.gnu.org/software/grub/), GPL-3.0-or-later, as packaged by Ubuntu. Source: <https://packages.ubuntu.com/source/grub2>
+
 ## Site-specific files
 
 Keep anything that belongs to a customer or employer (keys, host lists,
