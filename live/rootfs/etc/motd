@@ -1,0 +1,6 @@
+
+fieldkit live system. Nothing here touches the disks of this machine.
+  hwtest              test menu          hwtest monitor     dashboard only
+  nvidia-smi          GPU status         btop / nvtop       live views
+Reports are saved to reports/ on the stick.
+

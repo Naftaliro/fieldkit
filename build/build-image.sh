@@ -2,7 +2,11 @@
 # Builds the fieldkit USB stick.
 #
 #   sudo bash build/build-image.sh            build dist/fieldkit.img and dist/usb/
-#   sudo bash build/build-image.sh --size 512 image size in MiB (default 960)
+#   sudo bash build/build-image.sh --size 3600 image size in MiB (default 1800: fits a 2 GB stick)
+#   sudo bash build/build-image.sh --no-live  leave out the live Linux (memory test and toolkit only)
+#
+# The live Linux for CPU and GPU stress tests comes from dist/live/. When that
+# is missing, build/build-live.sh is run first; run it yourself to refresh it.
 #
 # Output:
 #   dist/fieldkit.img   Raw disk image: one FAT32 partition, boots on UEFI and
@@ -11,7 +15,8 @@
 #   dist/usb/           The same files as a folder. Copy its contents onto any
 #                       FAT32 stick: that boots on UEFI machines (not legacy BIOS).
 #
-# Needs: grub-pc-bin grub-efi-amd64-bin dosfstools fdisk unzip curl
+# Needs: grub-pc-bin grub-efi-amd64-bin dosfstools fdisk unzip curl,
+# and for the live Linux: debootstrap squashfs-tools zstd
 # (build/setup-build-host.sh installs them on Debian/Ubuntu, including WSL).
 
 set -euo pipefail
@@ -22,11 +27,13 @@ MT_URL="https://www.memtest.org/download/v${MT_VERSION}/${MT_ZIP}"
 MT_SHA256=a82fbb992639190fa489bf20b2aff79193616fa5ac4637efdc293f7d759f2a93
 MT_TAG=${MT_VERSION//./}
 
-SIZE_MB=960
+SIZE_MB=1800
+LIVE=1
 while [ $# -gt 0 ]; do
   case $1 in
     --size) SIZE_MB=$2; shift ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --no-live) LIVE=0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
   shift
@@ -56,6 +63,12 @@ trap cleanup EXIT
 
 step() { printf '\n== %s\n' "$1"; }
 
+# ------------------------------------------------------------- live linux
+if [ "$LIVE" = 1 ] && [ ! -f "$DIST/live/filesystem.squashfs" ]; then
+  step "Live Linux (dist/live/ is missing: building it)"
+  bash "$REPO/build/build-live.sh"
+fi
+
 # ------------------------------------------------------------- memtest86+
 step "Memtest86+ $MT_VERSION"
 mkdir -p "$CACHE"
@@ -78,9 +91,16 @@ cp "$REPO/boot/grub.cfg" "$STAGE/boot/grub/grub.cfg"
 printf 'fieldkit\n' > "$STAGE/boot/grub/fieldkit.id"
 cp -r "$REPO/toolkit/." "$STAGE/toolkit/"
 cp "$REPO/boot/STICK-README.txt" "$STAGE/README.txt"
-printf 'Reports written by the toolkit scripts land here.\r\n' > "$STAGE/reports/README.txt"
+printf 'Reports written by the toolkit scripts and the hardware test land here.\r\n' > "$STAGE/reports/README.txt"
+if [ "$LIVE" = 1 ]; then
+  mkdir -p "$STAGE/live"
+  cp "$DIST/live/vmlinuz" "$DIST/live/initrd.img" "$DIST/live/filesystem.squashfs" "$STAGE/live/"
+fi
 VERSION=$(cd "$REPO" && git describe --tags --always --dirty 2>/dev/null || echo dev)
 printf 'fieldkit %s\r\nbuilt %s\r\nMemtest86+ %s\r\n' "$VERSION" "$(date -u '+%F %H:%M UTC')" "$MT_VERSION" > "$STAGE/VERSION.txt"
+[ "$LIVE" = 1 ] && sed 's/$/\r/' "$DIST/live/live-version.txt" >> "$STAGE/VERSION.txt"
+NEED_MB=$(( $(du -sm "$STAGE" | cut -f1) + 24 ))
+[ "$SIZE_MB" -ge "$NEED_MB" ] || { echo "The files need $NEED_MB MiB: --size $SIZE_MB is too small."; exit 1; }
 
 # UEFI loader: a self-contained GRUB that looks for this stick's menu file,
 # so it works wherever the files are copied.

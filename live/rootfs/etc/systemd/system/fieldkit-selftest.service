@@ -1,0 +1,15 @@
+# Used by tests/live-test.sh: boot with "fieldkit.selftest" on the kernel
+# command line to run a short test without a keyboard, then power off.
+[Unit]
+Description=fieldkit: unattended self-test
+ConditionKernelCommandLine=fieldkit.selftest
+After=fieldkit-nvidia.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '/usr/local/bin/hwtest run --cpu --gpu --seconds 20 --plain; echo "FIELDKIT-SELFTEST exit=$$?"; ls /run/live/medium/reports; systemctl poweroff'
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target
