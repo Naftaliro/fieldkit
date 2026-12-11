@@ -1,0 +1,14 @@
+[Unit]
+Description=fieldkit: load the NVIDIA driver that fits this machine
+After=systemd-modules-load.service systemd-udevd.service
+Before=getty@tty1.service serial-getty@ttyS0.service fieldkit-selftest.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/fieldkit-nvidia-setup
+StandardOutput=journal+console
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

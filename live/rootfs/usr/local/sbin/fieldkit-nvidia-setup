@@ -1,0 +1,159 @@
+#!/usr/bin/python3
+"""Pick and load the NVIDIA driver that fits the GPUs in this machine.
+
+The live system carries more than one driver under /opt/nvidia/<version>/:
+a current one, and a legacy one for older cards the current driver has
+dropped. Each has a meta.json written by the build:
+
+    {"version": "...", "role": "current" | "legacy", "branch": "580", "modules": "open" | "closed"}
+
+The result is written to /run/fieldkit/nvidia.json for the test menu.
+"""
+import glob
+import json
+import os
+import subprocess
+import sys
+
+BASE = "/opt/nvidia"
+OUT = "/run/fieldkit/nvidia.json"
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def find_gpus():
+    gpus = []
+    for dev in sorted(glob.glob("/sys/bus/pci/devices/*")):
+        if read(dev + "/vendor") != "0x10de":
+            continue
+        if not read(dev + "/class").startswith("0x03"):  # display controllers only
+            continue
+        gpus.append({"pci": os.path.basename(dev), "devid": read(dev + "/device").lower()})
+    return gpus
+
+
+def load_drivers():
+    drivers = {}
+    for meta in glob.glob(BASE + "/*/meta.json"):
+        with open(meta) as f:
+            d = json.load(f)
+        d["dir"] = os.path.dirname(meta)
+        with open(d["dir"] + "/supported-gpus.json") as f:
+            chips = json.load(f)["chips"]
+        d["chips"] = {}
+        for c in chips:
+            d["chips"].setdefault(c["devid"].lower(), []).append(c)
+        drivers[d["role"]] = d
+    return drivers
+
+
+def choose(gpus, drivers):
+    """Return (driver, notes). Sets gpu['driver'] and gpu['name'] on each GPU."""
+    cur, leg = drivers.get("current"), drivers.get("legacy")
+    notes = []
+    for g in gpus:
+        entries = cur["chips"].get(g["devid"], []) if cur else []
+        g["name"] = entries[0]["name"] if entries else "NVIDIA device " + g["devid"]
+        if not entries:
+            # Not in the table: most likely newer than this stick.
+            g["driver"] = "current"
+            notes.append("%s is not in the driver's list; trying the current driver. "
+                         "If it fails, rebuild the stick with a newer driver." % g["name"])
+        elif any(not e.get("legacybranch") for e in entries):
+            g["driver"] = "current"
+        else:
+            branch = entries[0]["legacybranch"]
+            if leg and branch.startswith(leg["branch"]):
+                g["driver"] = "legacy"
+            else:
+                g["driver"] = None
+                notes.append("%s needs the %s legacy driver, which is not on this stick." % (g["name"], branch))
+    wanted = {g["driver"] for g in gpus if g["driver"]}
+    if "current" in wanted:
+        if "legacy" in wanted:
+            notes.append("This machine mixes new and old cards. Only one driver can be loaded: "
+                         "the older cards are not tested.")
+        return cur, notes
+    if "legacy" in wanted:
+        return leg, notes
+    return None, notes
+
+
+def sh(cmd):
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return p.returncode, p.stdout.strip()
+
+
+def insmod(path):
+    name = os.path.basename(path)[:-3].replace("-", "_")
+    if os.path.isdir("/sys/module/" + name):
+        return 0, ""
+    _, deps = sh(["modinfo", "-F", "depends", path])
+    for dep in deps.replace(",", " ").split():
+        if not os.path.isdir("/sys/module/" + dep.replace("-", "_")):
+            sh(["modprobe", dep])
+    return sh(["insmod", path])
+
+
+def activate(drv):
+    d = drv["dir"]
+    with open("/etc/ld.so.conf.d/nvidia.conf", "w") as f:
+        f.write(d + "/lib\n")
+    sh(["ldconfig"])
+    for tool in os.listdir(d + "/bin"):
+        link = "/usr/bin/" + tool
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(d + "/bin/" + tool, link)
+    os.makedirs("/lib/firmware/nvidia", exist_ok=True)
+    fw = "/lib/firmware/nvidia/" + drv["version"]
+    if not os.path.lexists(fw):
+        os.symlink(d + "/firmware", fw)
+    for mod in ("nvidia.ko", "nvidia-uvm.ko"):
+        rc, out = insmod("%s/modules/%s" % (d, mod))
+        if rc != 0:
+            _, log = sh(["sh", "-c", "dmesg | grep -iE 'nvidia|NVRM' | tail -n 8"])
+            return "Could not load %s: %s\n%s" % (mod, out, log)
+    sh(["nvidia-modprobe", "-u", "-c=0"])
+    sh(["nvidia-smi", "-pm", "1"])  # keep the driver initialised between queries
+    rc, out = sh(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"])
+    if rc != 0:
+        return "The driver loaded but nvidia-smi cannot talk to the GPU:\n" + out
+    return ""
+
+
+def main():
+    os.makedirs(os.path.dirname(OUT), exist_ok=True)
+    result = {"gpus": find_gpus(), "driver": None, "modules": None, "error": "", "notes": []}
+    try:
+        if result["gpus"]:
+            drv, result["notes"] = choose(result["gpus"], load_drivers())
+            if drv is None:
+                result["error"] = "No driver on this stick supports the NVIDIA card(s) in this machine."
+            else:
+                result["driver"], result["modules"] = drv["version"], drv["modules"]
+                result["error"] = activate(drv)
+    except Exception as e:  # never block the boot: report instead
+        result["error"] = "Driver setup crashed: %r" % (e,)
+    with open(OUT, "w") as f:
+        json.dump(result, f, indent=1)
+    n = len(result["gpus"])
+    if n == 0:
+        print("fieldkit: no NVIDIA GPU found")
+    elif result["error"]:
+        print("fieldkit: NVIDIA driver problem: " + result["error"])
+    else:
+        print("fieldkit: %d NVIDIA GPU(s), driver %s (%s modules)" % (n, result["driver"], result["modules"]))
+    for note in result["notes"]:
+        print("fieldkit: " + note)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
