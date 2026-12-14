@@ -151,3 +151,8 @@ The released image contains unmodified binaries of:
 
 Keep anything that belongs to a customer or employer (keys, host lists,
 addresses) in `site/`. That folder and all reports are ignored by git.
+
+## License
+
+fieldkit's own scripts and files are under the [MIT License](LICENSE).
+The third-party software listed above keeps its own licence.
